@@ -6,11 +6,15 @@ import { PassThrough, Readable, Writable } from "node:stream";
 import { test } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { stripVTControlCharacters } from "node:util";
-import type { FxAgent, FxTurn, FxTurnEvent } from "libfx";
+import type { FxAgent, FxStreamLine, FxTurn, FxTurnEvent } from "libfx";
 import { runChat } from "../src/chat.js";
 import { openConversations } from "../src/conversations.js";
+import { createTaskTools } from "../src/tasks.js";
 
-function mockAgent(events?: FxTurnEvent[]) {
+function mockAgent(
+  events?: FxTurnEvent[] | ((signal: AbortSignal | undefined) => AsyncIterable<FxTurnEvent>),
+  histories = new Map<string, FxStreamLine[]>(),
+) {
   const calls: [string, string][] = [];
   let count = 0;
   const agent: Pick<FxAgent, "session"> = {
@@ -18,23 +22,39 @@ function mockAgent(events?: FxTurnEvent[]) {
       let id = existing ?? null;
       return {
         get id() { return id; },
-        prompt(text): FxTurn {
+        prompt(text, options): FxTurn {
           const sessionId = id ??= `session-${++count}`;
           calls.push([sessionId, String(text)]);
+          const history = histories.get(sessionId) ?? [];
+          histories.set(sessionId, history);
+          const messageId = `message-${history.length}`;
+          const result = { messageId, stopReason: "end_turn" } as const;
+          history.push({ type: "turn_start", sessionId, messageId, input: String(text) });
           return {
-            messageId: "test",
-            accepted: Promise.resolve({ sessionId, messageId: "test" }),
-            result: Promise.resolve({ messageId: "test", stopReason: "end_turn" }),
+            messageId,
+            accepted: Promise.resolve({ sessionId, messageId }),
+            result: Promise.resolve(result),
             readable: new ReadableStream(),
             async *[Symbol.asyncIterator]() {
-              yield* events ?? [
+              for await (const event of (typeof events === "function" ? events(options?.signal) : events) ?? [
                 { type: "text_delta", delta: "line  1\n" },
                 { type: "text_delta", delta: "  line 2" },
-              ];
+              ] as const) {
+                history.push({ ...event, messageId });
+                yield event;
+              }
+              history.push({ type: "turn_end", ...result });
             },
           };
         },
-        stream() { throw new Error("Unexpected stream call"); },
+        stream() {
+          const bytes = new TextEncoder().encode((histories.get(id ?? "") ?? []).map((event) => `${JSON.stringify(event)}\n`).join(""));
+          return new ReadableStream({ start(controller) {
+            // Exercise arbitrary byte boundaries in the saved NDJSON.
+            for (let i = 0; i < bytes.length; i += 23) controller.enqueue(bytes.subarray(i, i + 23));
+            controller.close();
+          } });
+        },
         cancel() { throw new Error("Unexpected cancel call"); },
         steer() { throw new Error("Unexpected steer call"); },
         resume() { throw new Error("Unexpected resume call"); },
@@ -55,10 +75,11 @@ test("chat keeps turns together, can switch sessions, and resumes from the reope
   const dir = mkdtempSync(path.join(tmpdir(), "alt-fx-test-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const filename = path.join(dir, "app.db");
+  const histories = new Map<string, FxStreamLine[]>();
 
   async function chat(lines: string) {
     const store = openConversations(filename);
-    const { agent, calls } = mockAgent();
+    const { agent, calls } = mockAgent(undefined, histories);
     const output = capture();
     const status = capture();
     try {
@@ -79,10 +100,14 @@ test("chat keeps turns together, can switch sessions, and resumes from the reope
   assert.equal(first.output, "line  1\n  line 2\n".repeat(3));
   assert.equal(first.rows.length, 2);
 
-  const second = await chat("/resume list\n/resume\nlatest\n/resume missing\n/resume session-1\nolder\n/exit\n");
+  const second = await chat("/resume list\n/resume\nlatest\n/resume missing\n/resume 2\nolder\n/exit\n");
   assert.deepEqual(second.calls, [["session-2", "latest"], ["session-1", "older"]]);
-  assert.match(second.status, /session-1  \d{4}-/);
+  assert.equal(second.output, "line  1\n  line 2\n".repeat(2), "stdout contains only new replies");
+  assert.match(second.status, /1\. three  \d{4}-[^\n]+\n  2\. one  \d{4}-/);
+  assert.match(second.status, /You:\n    three\n\n  Assistant:\n    line  1\n      line 2/);
+  assert.match(second.status, /You:\n    one\n\n  Assistant:[\s\S]*You:\n    two\n\n  Assistant:/);
   assert.match(second.status, /Conversation not found/);
+  assert.doesNotMatch(second.status, /session-\d/);
 });
 
 test("terminal /resume opens a picker and only switches sessions on Enter", { timeout: 2_000 }, async (t) => {
@@ -90,7 +115,17 @@ test("terminal /resume opens a picker and only switches sessions on Enter", { ti
   const input = new PassThrough();
   const output = capture();
   const status = capture();
-  const { agent, calls } = mockAgent();
+  const history = (sessionId: string, firstMessage: string): FxStreamLine[] => [
+    { type: "turn_start", sessionId, messageId: "first", input: firstMessage },
+    { type: "text_delta", messageId: "first", delta: "Saved " },
+    { type: "text_delta", messageId: "first", delta: "reply." },
+    { type: "tool_end", messageId: "first", name: "read", id: "read", isError: false, content: "Do not replay tool output" },
+    { type: "turn_end", messageId: "first", stopReason: "end_turn" },
+  ];
+  const { agent, calls } = mockAgent(undefined, new Map([
+    ["older", history("older", "Fix the \x1b[31mparser\x1b[0m")],
+    ["newest", history("newest", "Review the tests")],
+  ]));
   const chat = runChat(agent, store, { input, output: output.stream, status: status.stream, terminal: true });
   t.after(async () => {
     input.end();
@@ -107,7 +142,8 @@ test("terminal /resume opens a picker and only switches sessions on Enter", { ti
   store.record("newest", "2026-01-02");
 
   await send("/resume\r");
-  assert.match(output.text(), /1\. newest[^\n]*\n  2\. older/);
+  assert.match(output.text(), /1\. Review the tests[^\n]*\n  2\. Fix the parser/);
+  assert.doesNotMatch(output.text(), /newest|older|Saved reply/);
   assert.match(output.text(), /Selected: 1\/2/);
   assert.doesNotMatch(status.text(), /Resumed/);
   await send("\x1b[B");
@@ -115,7 +151,9 @@ test("terminal /resume opens a picker and only switches sessions on Enter", { ti
   await send("\x1b[A");
   assert.match(output.text(), /Selected: 1\/2$/);
   await send("\x1b[B\r");
-  assert.match(status.text(), /Resumed older\./);
+  assert.match(status.text(), /Resumed conversation\./);
+  assert.match(output.text(), /You:\n    Fix the parser\n\n  Assistant:\n    Saved reply\./);
+  assert.doesNotMatch(output.text(), /Do not replay tool output/);
 
   await send("/resume\r");
   await send("\x03");
@@ -127,22 +165,27 @@ test("terminal /resume opens a picker and only switches sessions on Enter", { ti
 });
 
 const toolEvents: FxTurnEvent[] = [
-  { type: "tool_start", id: "read", name: "read_file", input: { path: "src/chat.ts" } },
-  { type: "tool_start", id: "cmd", name: "run_command", input: { command: "pnpm test" } },
-  { type: "tool_end", id: "cmd", name: "run_command", isError: false, content: JSON.stringify({ exitCode: 1, stderr: "\x1b[31mOne test failed\x1b[0m\nmore output" }) },
-  { type: "tool_end", id: "read", name: "read_file", isError: false, content: JSON.stringify({ content: "file contents are not an activity preview" }) },
+  { type: "tool_start", id: "read", name: "read", input: { path: "src/chat.ts" } },
+  { type: "tool_start", id: "cmd", name: "bash", input: { command: "pnpm test" } },
+  { type: "tool_end", id: "cmd", name: "bash", isError: false, content: JSON.stringify({ exitCode: 1, stderr: "\x1b[31mOne test failed\x1b[0m\nmore output" }) },
+  { type: "tool_end", id: "read", name: "read", isError: false, content: JSON.stringify({ content: "file contents are not an activity preview" }) },
   { type: "text_delta", delta: "I’ll revise the draft." },
-  { type: "tool_start", id: "write", name: "write_file", input: { path: "essays/ai.md", contents: "draft text" } },
-  { type: "tool_end", id: "write", name: "write_file", isError: false, content: JSON.stringify({ bytes: 123 }) },
+  { type: "tool_start", id: "write", name: "write", input: { path: "essays/ai.md", contents: "draft text" } },
+  { type: "tool_end", id: "write", name: "write", isError: false, content: JSON.stringify({ bytes: 123 }) },
   { type: "text_delta", delta: "Draft " },
   { type: "text_delta", delta: "saved." },
 ];
 
-test("interactive chat groups tools in order, reports failures, and separates streamed replies", { timeout: 2_000 }, async (t) => {
+test("interactive chat shows starts and results for overlapping tools without breaking streamed replies", { timeout: 2_000 }, async (t) => {
   const input = new PassThrough();
   const store = openConversations(":memory:");
   const transcript = capture();
-  const { agent } = mockAgent(toolEvents);
+  const { agent } = mockAgent([
+    ...toolEvents,
+    { type: "text_delta", delta: "\n" },
+    { type: "text_delta", delta: "\n  second line\nthird" },
+    { type: "text_delta", delta: " line\n" },
+  ]);
   Object.assign(transcript.stream, { isTTY: true, columns: 80 });
   const chat = runChat(agent, store, { input, output: transcript.stream, status: transcript.stream, terminal: true });
   t.after(async () => {
@@ -156,13 +199,55 @@ test("interactive chat groups tools in order, reports failures, and separates st
 
   const raw = transcript.text();
   const output = stripVTControlCharacters(raw);
-  assert.match(raw, /Working…\x1b\[1G\x1b\[2K/);
-  assert.match(output, /• Read files, ran commands ×\n├ Read src\/chat\.ts\n└ Exited 1 pnpm test · One test failed\n\nI’ll revise the draft\.\n/);
-  assert.match(output, /• Wrote files ✓\n└ Wrote essays\/ai\.md · 123 bytes\n\nDraft saved\.\n/);
-  assert.doesNotMatch(raw, /\x1b\[31m|more output|file contents are not|draft text|tool called/);
+  assert.match(output, /▸ read  src\/chat\.ts · started[^\n]*\n[^\n]*▸ bash  pnpm test · started/);
+  assert.match(output, /× bash  pnpm test · exit 1 · \d+ms · One test failed[^\n]*\n[^\n]*✓ read  src\/chat\.ts · done · \d+ms/);
+  assert.match(output, /  I’ll revise the draft\.\n  ▸ write  essays\/ai\.md · started/);
+  assert.match(output, /✓ write  essays\/ai\.md · done · \d+ms · 123 bytes/);
+  assert.match(output, /  Draft saved\.\n\n    second line\n  third line\n  • Done  \d+ms · 3 tools\n\n› /);
+  assert.doesNotMatch(raw, /more output|file contents are not|draft text/);
 });
 
-test("piped chat keeps plain reply output and existing tool notices", async () => {
+test("a slow tool is visible before it returns, and Ctrl+C clears the live timer", { timeout: 5_000 }, async (t) => {
+  const input = new PassThrough();
+  const store = openConversations(":memory:");
+  const transcript = capture();
+  Object.assign(transcript.stream, { isTTY: true, columns: 80 });
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const { agent } = mockAgent(async function* (signal) {
+    yield { type: "tool_start", id: "slow", name: "bash", input: { command: "pnpm test" } };
+    await new Promise<void>((resolve) => signal!.addEventListener("abort", () => resolve(), { once: true }));
+    signal!.throwIfAborted();
+  });
+  const chat = runChat(agent, store, { input, output: transcript.stream, status: transcript.stream, terminal: true });
+  t.after(async () => {
+    if (!input.writableEnded) input.end("\x03");
+    try { await chat; } finally { store.close(); }
+  });
+
+  input.write("run tests\r");
+  await setImmediate();
+  assert.match(transcript.text(), /pnpm test · started/);
+  assert.doesNotMatch(transcript.text(), /no result|Cancelled/);
+  now = 1270;
+  if (process.env.TERM !== "dumb") {
+    const before = transcript.text().length;
+    t.mock.timers.tick(120);
+    assert.match(transcript.text().slice(before), /\x1b\[2K.*1s · Running 1 tool/);
+  }
+
+  input.write("\x03");
+  await setImmediate();
+  assert.match(stripVTControlCharacters(transcript.text()), /pnpm test · no result · 1\.2s\n  – Cancelled  1\.2s · 1 tool\n/);
+  const after = transcript.text();
+  t.mock.timers.tick(120);
+  assert.equal(transcript.text(), after);
+  input.end("/exit\r");
+  await chat;
+});
+
+test("piped chat keeps replies on stdout and plain tool activity on stderr", async () => {
   const store = openConversations(":memory:");
   const output = capture();
   const status = capture();
@@ -171,10 +256,62 @@ test("piped chat keeps plain reply output and existing tool notices", async () =
       input: Readable.from(["draft an essay\n/exit\n"]), output: output.stream, status: status.stream, terminal: false,
     });
     assert.equal(output.text(), "I’ll revise the draft.Draft saved.\n");
-    assert.match(status.text(), /read_file tool called\nrun_command tool called\nwrite_file tool called\n$/);
+    assert.match(status.text(), /▸ read[^\n]*started\n[\s\S]*▸ bash[^\n]*started\n[\s\S]*▸ write[^\n]*started\n/);
+    assert.match(status.text(), /• Done  \d+ms · 3 tools\n$/);
+    assert.doesNotMatch(status.text(), /\x1b/);
   } finally {
     store.close();
   }
+});
+
+test("task activity shows the saved plan, individual status changes, and filtered lists", async (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), "alt-fx-task-ui-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const tools = createTaskTools(path.join(dir, "tasks.json"));
+  const { agent } = mockAgent(async function* (signal) {
+    const calls = [
+      ["task_write", { tasks: [
+        { id: "find", subject: "Find the \x1b[31mhandler\x1b[0m\nfirst", description: "Internal task details" },
+        { id: "edit", subject: "Edit the handler" },
+        { id: "verify", subject: "Verify the change" },
+      ] }],
+      ["task_update", { id: "find", status: "in_progress" }],
+      ["task_update", { id: "edit", status: "in_progress" }], // Refused: find is still active.
+      ["task_update", { id: "find", status: "completed" }],
+      ["task_update", { id: "edit", status: "cancelled" }],
+      ["list_tasks", { status: "pending" }],
+    ] as const;
+    for (const [index, [name, input]] of calls.entries()) {
+      const id = String(index);
+      const tool = tools.find((item) => item.name === name);
+      assert.ok(tool?.execute && signal);
+      yield { type: "tool_start", id, name, input };
+      const result = await tool.execute(input, { executionId: id, sessionId: "session-1", signal });
+      yield { type: "tool_end", id, name, isError: false, content: JSON.stringify(result) };
+    }
+    yield { type: "text_delta", delta: "Plan recorded." };
+  });
+  const store = openConversations(":memory:");
+  t.after(() => store.close());
+  const output = capture();
+  const status = capture();
+  await runChat(agent, store, {
+    input: Readable.from(["make a plan\n/exit\n"]), output: output.stream, status: status.stream, terminal: false,
+  });
+
+  const log = status.text();
+  assert.deepEqual(log.split("\n").filter((line) => line.startsWith("    ")), [
+    "    ○ Find the handler first (find) · Pending",
+    "    ○ Edit the handler (edit) · Pending",
+    "    ○ Verify the change (verify) · Pending",
+    "    ◐ Find the handler first (find) · In progress",
+    "    ✓ Find the handler first (find) · Completed",
+    "    – Edit the handler (edit) · Cancelled",
+    "    ○ Verify the change (verify) · Pending",
+  ]);
+  assert.match(log, /× task_update  edit · failed · [^\n]+find is already in_progress/);
+  assert.doesNotMatch(log, /\x1b|Internal task details/);
+  assert.equal(output.text(), "Plan recorded.\n");
 });
 
 test("record preserves creation time and orders sessions by last activity", () => {

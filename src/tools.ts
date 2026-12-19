@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { readdir, readFile, realpath, stat, writeFile, mkdir } from "node:fs/promises";
 import path from "node:path";
 import type { FxAgentTool, FxToolContext } from "libfx";
+import { createTaskTools } from "./tasks.js";
 
 const ROOT = path.resolve(process.cwd());
 const SKIP_DIRS = new Set(["node_modules", ".git", "dist", "coverage", ".fx", "data"]);
@@ -103,6 +104,12 @@ function globToRegExp(pattern: string): RegExp {
   return new RegExp(`${source}$`);
 }
 
+function normalizeGlob(pattern: string): string {
+  const normalized = pattern.replaceAll("\\", "/");
+  if (normalized.startsWith("/") || normalized.includes("/")) return normalized;
+  return `**/${normalized}`;
+}
+
 async function walkFiles(
   start: string,
   visit: (absolute: string, relative: string) => Promise<boolean> | boolean,
@@ -130,10 +137,9 @@ async function walkFiles(
   }
 }
 
-const readFileTool: FxAgentTool = {
-  name: "read_file",
-  description:
-    "Read a UTF-8 text file in the workspace. Use offset (1-based line) and limit to read a slice of a long file.",
+const readTool: FxAgentTool = {
+  name: "read",
+  description: "Read the contents of a UTF-8 text file in the workspace. Use offset (1-based line) and limit to read a slice of a long file.",
   inputSchema: {
     type: "object",
     properties: {
@@ -177,77 +183,9 @@ const readFileTool: FxAgentTool = {
   },
 };
 
-const searchFilesTool: FxAgentTool = {
-  name: "search_files",
-  description:
-    "Search workspace text files for a string or regular expression. Skips node_modules, .git, dist, and coverage.",
-  inputSchema: {
-    type: "object",
-    properties: {
-      query: { type: "string", description: "Text or regular expression to find." },
-      path: { type: "string", description: "File or directory to search. Defaults to the workspace root." },
-      glob: { type: "string", description: "Optional glob, such as src/**/*.ts." },
-      regex: { type: "boolean", description: "Treat query as a regular expression. Defaults to false." },
-    },
-    required: ["query"],
-    additionalProperties: false,
-  },
-  idempotent: true,
-  async execute(input: {
-    query?: unknown;
-    path?: unknown;
-    glob?: unknown;
-    regex?: unknown;
-  }): Promise<ToolResult> {
-    const query = requireString(input.query, "query");
-    const rootInput = optionalString(input.path) ?? ".";
-    const glob = optionalString(input.glob);
-    if (input.regex != null && typeof input.regex !== "boolean") throw new Error("regex must be a boolean");
-    const useRegex = input.regex === true;
-    const matcher = useRegex ? new RegExp(query) : null;
-    const globMatcher = glob ? globToRegExp(glob) : null;
-    const searchRoot = resolveWorkspacePath(rootInput);
-    await assertRealpathInsideWorkspace(searchRoot);
-    const info = await stat(searchRoot);
-    const matches: { path: string; line: number; text: string }[] = [];
-    let truncated = false;
-
-    const scan = async (absolute: string, relative: string) => {
-      if (globMatcher && !globMatcher.test(relative)) return false;
-      const fileInfo = await stat(absolute);
-      if (fileInfo.size > MAX_FILE_BYTES) return false;
-      const text = await readFile(absolute, "utf8");
-      if (text.includes("\u0000")) return false;
-      const lines = text.split("\n");
-      for (let index = 0; index < lines.length; index++) {
-        const line = lines[index] ?? "";
-        const hit = matcher ? matcher.test(line) : line.includes(query);
-        if (!hit) continue;
-        if (matches.length >= MAX_SEARCH_MATCHES) {
-          truncated = true;
-          return true;
-        }
-        matches.push({ path: relative, line: index + 1, text: line.slice(0, 400) });
-      }
-      return false;
-    };
-
-    if (info.isFile()) {
-      await scan(searchRoot, toWorkspacePath(searchRoot));
-    } else if (info.isDirectory()) {
-      await walkFiles(searchRoot, scan);
-    } else {
-      throw new Error("Path is not a file or directory");
-    }
-
-    return { matches, truncated };
-  },
-};
-
-const writeFileTool: FxAgentTool = {
-  name: "write_file",
-  description:
-    "Create or replace a UTF-8 text file in the workspace. Parent directories are created when missing. Prefer edit_file for small changes.",
+const writeTool: FxAgentTool = {
+  name: "write",
+  description: "Create a file or overwrite an existing one with the full UTF-8 contents. Parent directories are created when missing. Prefer edit for a change inside an existing file.",
   inputSchema: {
     type: "object",
     properties: {
@@ -269,10 +207,10 @@ const writeFileTool: FxAgentTool = {
   },
 };
 
-const editFileTool: FxAgentTool = {
-  name: "edit_file",
+const editTool: FxAgentTool = {
+  name: "edit",
   description:
-    "Replace one exact occurrence of old_string in a workspace file with new_string. old_string must match the file exactly once, including whitespace.",
+    "Modify one section of an existing file. Replaces a single exact occurrence of old_string with new_string, including whitespace.",
   inputSchema: {
     type: "object",
     properties: {
@@ -300,62 +238,77 @@ const editFileTool: FxAgentTool = {
   },
 };
 
-const listDirectoryTool: FxAgentTool = {
-  name: "list_directory",
-  description: "List files and directories in the workspace. Skips node_modules, .git, dist, and coverage.",
+const grepTool: FxAgentTool = {
+  name: "grep",
+  description:
+    "Search workspace text for a regular expression, or for literal text when literal is true. Skips node_modules, .git, dist, coverage, and data.",
   inputSchema: {
     type: "object",
     properties: {
-      path: { type: "string", description: "Directory path relative to the workspace root. Defaults to ." },
-      recursive: { type: "boolean", description: "List nested files. Defaults to false." },
+      pattern: { type: "string", description: "Regular expression to find. A literal string when literal is true." },
+      path: { type: "string", description: "File or directory to search. Defaults to the workspace root." },
+      glob: { type: "string", description: "Optional glob, such as src/**/*.ts." },
+      literal: { type: "boolean", description: "Treat pattern as plain text. Defaults to false." },
     },
-    required: [],
+    required: ["pattern"],
     additionalProperties: false,
   },
   idempotent: true,
-  async execute(input: { path?: unknown; recursive?: unknown }): Promise<ToolResult> {
-    const dirInput = optionalString(input.path) ?? ".";
-    if (input.recursive != null && typeof input.recursive !== "boolean") {
-      throw new Error("recursive must be a boolean");
-    }
-    const dirPath = resolveWorkspacePath(dirInput);
-    await assertRealpathInsideWorkspace(dirPath);
-    const info = await stat(dirPath);
-    if (!info.isDirectory()) throw new Error("Path is not a directory");
-    const entries: { path: string; type: "file" | "dir" }[] = [];
+  async execute(input: {
+    pattern?: unknown;
+    path?: unknown;
+    glob?: unknown;
+    literal?: unknown;
+  }): Promise<ToolResult> {
+    const pattern = requireString(input.pattern, "pattern");
+    const rootInput = optionalString(input.path) ?? ".";
+    const glob = optionalString(input.glob);
+    if (input.literal != null && typeof input.literal !== "boolean") throw new Error("literal must be a boolean");
+    const literal = input.literal === true;
+    const matcher = literal ? null : new RegExp(pattern);
+    const globMatcher = glob ? globToRegExp(normalizeGlob(glob)) : null;
+    const searchRoot = resolveWorkspacePath(rootInput);
+    await assertRealpathInsideWorkspace(searchRoot);
+    const info = await stat(searchRoot);
+    const matches: { path: string; line: number; text: string }[] = [];
     let truncated = false;
 
-    if (input.recursive === true) {
-      await walkFiles(dirPath, (absolute) => {
-        if (entries.length >= MAX_LIST_ENTRIES) {
+    const scan = async (absolute: string, relative: string) => {
+      if (globMatcher && !globMatcher.test(relative)) return false;
+      const fileInfo = await stat(absolute);
+      if (fileInfo.size > MAX_FILE_BYTES) return false;
+      const text = await readFile(absolute, "utf8");
+      if (text.includes("\u0000")) return false;
+      const lines = text.split("\n");
+      for (let index = 0; index < lines.length; index++) {
+        const line = lines[index] ?? "";
+        const hit = matcher ? matcher.test(line) : line.includes(pattern);
+        if (!hit) continue;
+        if (matches.length >= MAX_SEARCH_MATCHES) {
           truncated = true;
           return true;
         }
-        entries.push({ path: toWorkspacePath(absolute), type: "file" });
-        return false;
-      });
-    } else {
-      const children = await readdir(dirPath, { withFileTypes: true });
-      for (const child of children) {
-        if (SKIP_DIRS.has(child.name)) continue;
-        if (entries.length >= MAX_LIST_ENTRIES) {
-          truncated = true;
-          break;
-        }
-        const type = child.isDirectory() ? "dir" : child.isFile() ? "file" : null;
-        if (!type) continue;
-        entries.push({ path: toWorkspacePath(path.join(dirPath, child.name)), type });
+        matches.push({ path: relative, line: index + 1, text: line.slice(0, 400) });
       }
+      return false;
+    };
+
+    if (info.isFile()) {
+      await scan(searchRoot, toWorkspacePath(searchRoot));
+    } else if (info.isDirectory()) {
+      await walkFiles(searchRoot, scan);
+    } else {
+      throw new Error("Path is not a file or directory");
     }
 
-    entries.sort((a, b) => a.path.localeCompare(b.path));
-    return { path: toWorkspacePath(dirPath), entries, truncated };
+    return { matches, truncated };
   },
 };
 
-const findFilesTool: FxAgentTool = {
-  name: "find_files",
-  description: "Find workspace files by glob, such as src/**/*.ts. Skips node_modules, .git, dist, and coverage.",
+const globTool: FxAgentTool = {
+  name: "glob",
+  description:
+    "Find files by a path or filename glob, such as src/**/*.ts or *.md. A pattern with no slash matches a file name anywhere. Skips node_modules, .git, dist, coverage, and data.",
   inputSchema: {
     type: "object",
     properties: {
@@ -373,7 +326,7 @@ const findFilesTool: FxAgentTool = {
     await assertRealpathInsideWorkspace(searchRoot);
     const info = await stat(searchRoot);
     if (!info.isDirectory()) throw new Error("Path is not a directory");
-    const matcher = globToRegExp(pattern);
+    const matcher = globToRegExp(normalizeGlob(pattern));
     const files: string[] = [];
     let truncated = false;
     await walkFiles(searchRoot, (_absolute, relative) => {
@@ -390,10 +343,10 @@ const findFilesTool: FxAgentTool = {
   },
 };
 
-const runCommandTool: FxAgentTool = {
-  name: "run_command",
+const bashTool: FxAgentTool = {
+  name: "bash",
   description:
-    "Run a shell command in the workspace root. Use it for tests, typechecks, and other project commands. Output is truncated.",
+    "Run a shell command in the workspace root. Use it for scripts, builds, tests, and git operations. Output is truncated.",
   inputSchema: {
     type: "object",
     properties: {
@@ -481,12 +434,11 @@ function runShell(command: string, signal: AbortSignal): Promise<ToolResult> {
   });
 }
 
-export const tools: readonly FxAgentTool[] = [
-  readFileTool,
-  searchFilesTool,
-  writeFileTool,
-  editFileTool,
-  listDirectoryTool,
-  findFilesTool,
-  runCommandTool,
-];
+const workspaceTools: readonly FxAgentTool[] = [readTool, writeTool, editTool, grepTool, globTool, bashTool];
+
+export function createTools(options?: { tasksFile?: string }): readonly FxAgentTool[] {
+  const tasksFile = options?.tasksFile ?? path.join(ROOT, "data", "agent-tasks.json");
+  return [...workspaceTools, ...createTaskTools(tasksFile)];
+}
+
+export const tools = createTools();
